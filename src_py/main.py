@@ -12,7 +12,8 @@ from PyQt6.QtWidgets import (
     QDialog, QDialogButtonBox, QFormLayout, QSpinBox, QDoubleSpinBox,
     QComboBox, QCheckBox, QGroupBox, QGraphicsView, QGraphicsScene,
     QGraphicsRectItem, QGraphicsPixmapItem, QGraphicsTextItem,
-    QGraphicsItem, QAbstractItemView, QPushButton, QFrame
+    QGraphicsItem, QAbstractItemView, QPushButton, QFrame,
+    QTableWidget, QTableWidgetItem, QHeaderView
 )
 from PyQt6.QtCore import Qt, QRectF, QPointF, pyqtSignal, QSize
 from PyQt6.QtGui import (
@@ -86,6 +87,9 @@ class I18n:
             'page': {'zh': '页', 'en': 'Page'},
             'printed': {'zh': '已打印', 'en': 'Printed'},
             'pages_suffix': {'zh': '页', 'en': 'page(s)'},
+            'row_span': {'zh': '跨行', 'en': 'RowSpan'},
+            'col_span': {'zh': '跨列', 'en': 'ColSpan'},
+            'page_info': {'zh': '页面', 'en': 'Page'},
         }
 
     def t(self, key):
@@ -542,10 +546,24 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(QLabel(i18n.t('documents')))
         left_layout.addWidget(self.doc_list)
 
-        self.page_list = QListWidget()
-        self.page_list.setMaximumWidth(320)
+        self.page_table = QTableWidget()
+        self.page_table.setMaximumWidth(420)
+        self.page_table.setColumnCount(4)
+        self.page_table.setHorizontalHeaderLabels([
+            "", i18n.t('page_info'), i18n.t('row_span'), i18n.t('col_span')
+        ])
+        self.page_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.page_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.page_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.page_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.page_table.setColumnWidth(0, 30)
+        self.page_table.setColumnWidth(2, 60)
+        self.page_table.setColumnWidth(3, 60)
+        self.page_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.page_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.page_table.verticalHeader().setVisible(False)
         left_layout.addWidget(QLabel(i18n.t('pages')))
-        left_layout.addWidget(self.page_list)
+        left_layout.addWidget(self.page_table)
 
         splitter.addWidget(left_panel)
 
@@ -697,6 +715,8 @@ class MainWindow(QMainWindow):
         self.on_settings_changed()
 
     def on_settings_changed(self):
+        old_rows = self.settings.rows
+        old_cols = self.settings.cols
         self.settings.rows = self.spin_rows.value()
         self.settings.cols = self.spin_cols.value()
         self.settings.page_margin_left = self.spin_page_margin.value()
@@ -705,7 +725,29 @@ class MainWindow(QMainWindow):
         self.settings.page_margin_bottom = self.spin_page_margin.value()
         self.settings.element_margin = self.spin_element_margin.value()
         self.settings.auto_rotate = self.chk_auto_rotate.isChecked()
+        if self.settings.rows < old_rows or self.settings.cols < old_cols:
+            for sp in self.source_pages:
+                sp['row_span'] = 1
+                sp['col_span'] = 1
+        self._update_spinbox_ranges()
         self.arrange_pages()
+
+    def _update_spinbox_ranges(self):
+        for row in range(self.page_table.rowCount()):
+            row_spin = self.page_table.cellWidget(row, 2)
+            col_spin = self.page_table.cellWidget(row, 3)
+            if row_spin:
+                row_spin.blockSignals(True)
+                row_spin.setRange(1, self.settings.rows)
+                if row_spin.value() > self.settings.rows:
+                    row_spin.setValue(1)
+                row_spin.blockSignals(False)
+            if col_spin:
+                col_spin.blockSignals(True)
+                col_spin.setRange(1, self.settings.cols)
+                if col_spin.value() > self.settings.cols:
+                    col_spin.setValue(1)
+                col_spin.blockSignals(False)
 
     def refresh_layout(self):
         self.arrange_pages()
@@ -731,37 +773,83 @@ class MainWindow(QMainWindow):
         cell_width = (content_width - (settings.cols - 1) * settings.element_margin * 3.78) / settings.cols
         cell_height = (content_height - (settings.rows - 1) * settings.element_margin * 3.78) / settings.rows
 
-        pages_per_paper = settings.rows * settings.cols
-        total_papers = max(1, (len(self.source_pages) + pages_per_paper - 1) // pages_per_paper)
-
         self.canvas.scene.clear()
         self.canvas.pages = []
         self.canvas.papers = []
 
-        for paper_idx in range(total_papers):
-            paper_x = 0
-            paper_y = paper_idx * (paper_height + 40)
-            paper = self.canvas.add_paper(paper_x, paper_y, paper_width, paper_height)
+        papers = []
+        current_paper = [[False] * settings.cols for _ in range(settings.rows)]
+        papers.append(current_paper)
 
-        for i, src in enumerate(self.source_pages):
-            doc_index, page_index = src
+        for sp in self.source_pages:
+            doc_index = sp['doc_index']
+            page_index = sp['page_index']
+            row_span = sp['row_span']
+            col_span = sp['col_span']
             doc = self.documents[doc_index]
             pixmap = doc.render_page(page_index, zoom=2.0)
             page_item = self.canvas.add_page(page_index, doc_index, pixmap)
             page_item.source_width = doc.pages[page_index]['width']
             page_item.source_height = doc.pages[page_index]['height']
+            page_item._row_span = row_span
+            page_item._col_span = col_span
 
-        for i, item in enumerate(self.canvas.pages):
-            page_idx = i // pages_per_paper
-            idx_in_page = i % pages_per_paper
-            row = idx_in_page // settings.cols
-            col = idx_in_page % settings.cols
+            placed = False
+            for paper_idx, grid in enumerate(papers):
+                for r in range(settings.rows - row_span + 1):
+                    for c in range(settings.cols - col_span + 1):
+                        can_place = True
+                        for dr in range(row_span):
+                            for dc in range(col_span):
+                                if grid[r + dr][c + dc]:
+                                    can_place = False
+                                    break
+                            if not can_place:
+                                break
+                        if can_place:
+                            for dr in range(row_span):
+                                for dc in range(col_span):
+                                    grid[r + dr][c + dc] = True
+                            page_item._paper_idx = paper_idx
+                            page_item._grid_row = r
+                            page_item._grid_col = c
+                            placed = True
+                            break
+                    if placed:
+                        break
+                if placed:
+                    break
+
+            if not placed:
+                new_grid = [[False] * settings.cols for _ in range(settings.rows)]
+                papers.append(new_grid)
+                for dr in range(row_span):
+                    for dc in range(col_span):
+                        new_grid[dr][dc] = True
+                page_item._paper_idx = len(papers) - 1
+                page_item._grid_row = 0
+                page_item._grid_col = 0
+
+        for paper_idx in range(len(papers)):
+            paper_x = 0
+            paper_y = paper_idx * (paper_height + 40)
+            self.canvas.add_paper(paper_x, paper_y, paper_width, paper_height)
+
+        for item in self.canvas.pages:
+            paper_idx = getattr(item, '_paper_idx', 0)
+            r = getattr(item, '_grid_row', 0)
+            c = getattr(item, '_grid_col', 0)
+            row_span = getattr(item, '_row_span', 1)
+            col_span = getattr(item, '_col_span', 1)
 
             paper_x = 0
-            paper_y = page_idx * (paper_height + 40)
+            paper_y = paper_idx * (paper_height + 40)
 
-            x = paper_x + margin_left + col * (cell_width + settings.element_margin * 3.78)
-            y = paper_y + margin_top + row * (cell_height + settings.element_margin * 3.78)
+            span_w = col_span * cell_width + (col_span - 1) * settings.element_margin * 3.78
+            span_h = row_span * cell_height + (row_span - 1) * settings.element_margin * 3.78
+
+            x = paper_x + margin_left + c * (cell_width + settings.element_margin * 3.78)
+            y = paper_y + margin_top + r * (cell_height + settings.element_margin * 3.78)
 
             item.setPos(x, y)
             item.setVisible(True)
@@ -772,28 +860,28 @@ class MainWindow(QMainWindow):
                 src_h = pm.height()
 
                 if settings.auto_rotate:
-                    cell_ratio = cell_width / cell_height
+                    cell_ratio = span_w / span_h
                     page_ratio = src_w / src_h
                     if (cell_ratio > 1 and page_ratio < 1) or (cell_ratio < 1 and page_ratio > 1):
                         src_w, src_h = src_h, src_w
                         pm = pm.transformed(QTransform().rotate(-90))
 
-                scale_w = cell_width / src_w
-                scale_h = cell_height / src_h
+                scale_w = span_w / src_w
+                scale_h = span_h / src_h
                 scale = min(scale_w, scale_h)
 
                 new_w = src_w * scale
                 new_h = src_h * scale
 
-                offset_x = (cell_width - new_w) / 2
-                offset_y = (cell_height - new_h) / 2
+                offset_x = (span_w - new_w) / 2
+                offset_y = (span_h - new_h) / 2
 
-                item.setRect(0, 0, cell_width, cell_height)
+                item.setRect(0, 0, span_w, span_h)
                 item.pixmap_item.setPixmap(pm)
                 item.pixmap_item.setScale(scale)
                 item.pixmap_item.setPos(2 + offset_x, 2 + offset_y)
                 if hasattr(item, 'label'):
-                    item.label.setPos(2, cell_height + 2)
+                    item.label.setPos(2, span_h + 2)
 
         self.canvas.fit_to_view()
 
@@ -826,7 +914,7 @@ class MainWindow(QMainWindow):
             self.doc_list.addItem(item)
             self.status.showMessage(f"{i18n.t('loaded')}: {doc.file_name}")
             if doc.page_count > 0:
-                self._toggle_page((doc_index, 0), True)
+                self._toggle_page(doc_index, 0, True)
                 self.arrange_pages()
         else:
             QMessageBox.warning(self, i18n.t('warning'), f"{i18n.t('could_not_load')}: {file_path}")
@@ -836,29 +924,74 @@ class MainWindow(QMainWindow):
         if doc_index is None or doc_index < 0 or doc_index >= len(self.documents):
             return
         doc = self.documents[doc_index]
-        self.page_list.clear()
+        self.page_table.blockSignals(True)
+        self.page_table.setRowCount(0)
         for i, page in enumerate(doc.pages):
-            page_item = QListWidgetItem(f"{i18n.t('page')} {i + 1} ({page['width']:.0f} x {page['height']:.0f} mm)")
-            page_item.setData(Qt.ItemDataRole.UserRole, (doc_index, i))
-            page_item.setFlags(page_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            is_checked = (doc_index, i) in self.source_pages
-            page_item.setCheckState(Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
-            self.page_list.addItem(page_item)
-        self.page_list.itemChanged.connect(self.on_page_checked)
-        self.page_list.keyPressEvent = self.on_page_list_key_press
+            row = self.page_table.rowCount()
+            self.page_table.insertRow(row)
+            chk_item = QTableWidgetItem()
+            chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            is_checked = any(sp['doc_index'] == doc_index and sp['page_index'] == i for sp in self.source_pages)
+            chk_item.setCheckState(Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
+            chk_item.setData(Qt.ItemDataRole.UserRole, (doc_index, i))
+            self.page_table.setItem(row, 0, chk_item)
+            info_item = QTableWidgetItem(f"{i18n.t('page')} {i + 1} ({page['width']:.0f}x{page['height']:.0f}mm)")
+            info_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            self.page_table.setItem(row, 1, info_item)
+            span_data = self._get_span(doc_index, i)
+            row_spin = QSpinBox()
+            row_spin.setRange(1, self.settings.rows)
+            row_spin.setValue(span_data['row_span'])
+            row_spin.valueChanged.connect(lambda val, di=doc_index, pi=i: self._on_row_span_changed(di, pi, val))
+            self.page_table.setCellWidget(row, 2, row_spin)
+            col_spin = QSpinBox()
+            col_spin.setRange(1, self.settings.cols)
+            col_spin.setValue(span_data['col_span'])
+            col_spin.valueChanged.connect(lambda val, di=doc_index, pi=i: self._on_col_span_changed(di, pi, val))
+            self.page_table.setCellWidget(row, 3, col_spin)
+        self.page_table.blockSignals(False)
+        try:
+            self.page_table.itemChanged.disconnect(self.on_page_checked)
+        except:
+            pass
+        self.page_table.itemChanged.connect(self.on_page_checked)
+        self.page_table.keyPressEvent = self.on_page_table_key_press
 
-    def on_page_list_key_press(self, event):
+    def _get_span(self, doc_index, page_index):
+        for sp in self.source_pages:
+            if sp['doc_index'] == doc_index and sp['page_index'] == page_index:
+                return sp
+        return {'row_span': 1, 'col_span': 1}
+
+    def _on_row_span_changed(self, doc_index, page_index, val):
+        for sp in self.source_pages:
+            if sp['doc_index'] == doc_index and sp['page_index'] == page_index:
+                sp['row_span'] = val
+                break
+        self.arrange_pages()
+
+    def _on_col_span_changed(self, doc_index, page_index, val):
+        for sp in self.source_pages:
+            if sp['doc_index'] == doc_index and sp['page_index'] == page_index:
+                sp['col_span'] = val
+                break
+        self.arrange_pages()
+
+    def on_page_table_key_press(self, event):
         if event.key() == Qt.Key.Key_Return or event.key() == Qt.Key.Key_Enter:
-            current_item = self.page_list.currentItem()
-            if current_item:
-                current_state = current_item.checkState()
-                new_state = Qt.CheckState.Unchecked if current_state == Qt.CheckState.Checked else Qt.CheckState.Checked
-                current_item.setCheckState(new_state)
-                current_row = self.page_list.currentRow()
-                if current_row < self.page_list.count() - 1:
-                    self.page_list.setCurrentRow(current_row + 1)
+            current_row = self.page_table.currentRow()
+            if current_row >= 0:
+                chk_item = self.page_table.item(current_row, 0)
+                if chk_item:
+                    self.page_table.blockSignals(True)
+                    current_state = chk_item.checkState()
+                    new_state = Qt.CheckState.Unchecked if current_state == Qt.CheckState.Checked else Qt.CheckState.Checked
+                    chk_item.setCheckState(new_state)
+                    self.page_table.blockSignals(False)
+                    if current_row < self.page_table.rowCount() - 1:
+                        self.page_table.setCurrentCell(current_row + 1, 0)
         else:
-            QListWidget.keyPressEvent(self.page_list, event)
+            QTableWidget.keyPressEvent(self.page_table, event)
 
     def on_page_checked(self, item):
         data = item.data(Qt.ItemDataRole.UserRole)
@@ -866,16 +999,35 @@ class MainWindow(QMainWindow):
             return
         doc_index, page_index = data
         checked = item.checkState() == Qt.CheckState.Checked
-        self._toggle_page((doc_index, page_index), checked)
+        self.page_table.blockSignals(True)
+        self._toggle_page(doc_index, page_index, checked)
+        self.page_table.blockSignals(False)
 
-    def _toggle_page(self, page_ref, add):
+    def _toggle_page(self, doc_index, page_index, add):
         if add:
-            if page_ref not in self.source_pages:
-                self.source_pages.append(page_ref)
+            if not any(sp['doc_index'] == doc_index and sp['page_index'] == page_index for sp in self.source_pages):
+                row_span, col_span = self._read_span_from_table(doc_index, page_index)
+                self.source_pages.append({
+                    'doc_index': doc_index,
+                    'page_index': page_index,
+                    'row_span': row_span,
+                    'col_span': col_span
+                })
         else:
-            if page_ref in self.source_pages:
-                self.source_pages.remove(page_ref)
+            self.source_pages = [sp for sp in self.source_pages
+                                 if not (sp['doc_index'] == doc_index and sp['page_index'] == page_index)]
         self.arrange_pages()
+
+    def _read_span_from_table(self, doc_index, page_index):
+        for row in range(self.page_table.rowCount()):
+            item = self.page_table.item(row, 0)
+            if item and item.data(Qt.ItemDataRole.UserRole) == (doc_index, page_index):
+                row_spin = self.page_table.cellWidget(row, 2)
+                col_spin = self.page_table.cellWidget(row, 3)
+                rs = row_spin.value() if row_spin else 1
+                cs = col_spin.value() if col_spin else 1
+                return rs, cs
+        return 1, 1
 
     def doc_list_drag_enter(self, event):
         if event.mimeData().hasUrls():
@@ -936,48 +1088,50 @@ class MainWindow(QMainWindow):
 
         painter = QPainter(printer)
 
-        pages_per_paper = self.settings.rows * self.settings.cols
-        total_papers = (len(self.canvas.pages) + pages_per_paper - 1) // pages_per_paper
-
         pw_mm, ph_mm = self.get_paper_size_mm()
         if self.settings.orientation == "landscape":
             pw_mm, ph_mm = ph_mm, pw_mm
 
-        for paper_idx in range(total_papers):
+        content_width = pw_mm - margin_left - margin_right
+        content_height = ph_mm - margin_top - margin_bottom
+        cell_width = (content_width - (self.settings.cols - 1) * self.settings.element_margin) / self.settings.cols
+        cell_height = (content_height - (self.settings.rows - 1) * self.settings.element_margin) / self.settings.rows
+
+        paper_indices = sorted(set(getattr(item, '_paper_idx', 0) for item in self.canvas.pages))
+        total_papers = len(paper_indices)
+
+        for paper_idx in paper_indices:
             if paper_idx > 0:
                 printer.newPage()
 
-            start_idx = paper_idx * pages_per_paper
-            end_idx = min(start_idx + pages_per_paper, len(self.canvas.pages))
+            for item in self.canvas.pages:
+                if getattr(item, '_paper_idx', 0) != paper_idx:
+                    continue
 
-            for i in range(start_idx, end_idx):
-                item = self.canvas.pages[i]
+                r = getattr(item, '_grid_row', 0)
+                c = getattr(item, '_grid_col', 0)
+                row_span = getattr(item, '_row_span', 1)
+                col_span = getattr(item, '_col_span', 1)
 
-                idx_in_paper = i - start_idx
-                row = idx_in_paper // self.settings.cols
-                col = idx_in_paper % self.settings.cols
+                span_w = col_span * cell_width + (col_span - 1) * self.settings.element_margin
+                span_h = row_span * cell_height + (row_span - 1) * self.settings.element_margin
 
-                content_width = pw_mm - margin_left - margin_right
-                content_height = ph_mm - margin_top - margin_bottom
-                cell_width = (content_width - (self.settings.cols - 1) * self.settings.element_margin) / self.settings.cols
-                cell_height = (content_height - (self.settings.rows - 1) * self.settings.element_margin) / self.settings.rows
-
-                x = margin_left + col * (cell_width + self.settings.element_margin)
-                y = margin_top + row * (cell_height + self.settings.element_margin)
+                x = margin_left + c * (cell_width + self.settings.element_margin)
+                y = margin_top + r * (cell_height + self.settings.element_margin)
 
                 if item.pixmap_item and item.pixmap_item.pixmap():
                     pm = item.pixmap_item.pixmap()
                     src_w = pm.width()
                     src_h = pm.height()
 
-                    scale_w = (cell_width * printer.resolution() / 25.4) / src_w
-                    scale_h = (cell_height * printer.resolution() / 25.4) / src_h
+                    scale_w = (span_w * printer.resolution() / 25.4) / src_w
+                    scale_h = (span_h * printer.resolution() / 25.4) / src_h
                     scale = min(scale_w, scale_h)
 
                     new_w = src_w * scale
                     new_h = src_h * scale
-                    offset_x = ((cell_width * printer.resolution() / 25.4) - new_w) / 2
-                    offset_y = ((cell_height * printer.resolution() / 25.4) - new_h) / 2
+                    offset_x = ((span_w * printer.resolution() / 25.4) - new_w) / 2
+                    offset_y = ((span_h * printer.resolution() / 25.4) - new_h) / 2
 
                     painter.drawPixmap(int(x * printer.resolution() / 25.4 + offset_x), int(y * printer.resolution() / 25.4 + offset_y), pm.scaled(
                         int(new_w), int(new_h),
@@ -987,7 +1141,7 @@ class MainWindow(QMainWindow):
                 else:
                     painter.setPen(QPen(QColor(0, 0, 0), 1))
                     painter.setBrush(QBrush(QColor(255, 255, 255)))
-                    painter.drawRect(int(x * printer.resolution() / 25.4), int(y * printer.resolution() / 25.4), int(cell_width * printer.resolution() / 25.4), int(cell_height * printer.resolution() / 25.4))
+                    painter.drawRect(int(x * printer.resolution() / 25.4), int(y * printer.resolution() / 25.4), int(span_w * printer.resolution() / 25.4), int(span_h * printer.resolution() / 25.4))
 
         painter.end()
         self.status.showMessage(f"{i18n.t('printed')} {total_papers} {i18n.t('pages_suffix')}")
